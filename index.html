@@ -1,0 +1,170 @@
+<!doctype html>
+<html lang="en"><head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>GitHub Updater</title>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.1/jszip.min.js"></script>
+<style>
+:root{color-scheme:light dark;--bg:#fafafa;--fg:#161616;--card:#fff;--bd:#ddd;--ok:#1a7f37;--bad:#c62828}
+@media(prefers-color-scheme:dark){:root{--bg:#111;--fg:#eee;--card:#1b1b1b;--bd:#333;--ok:#4cc26b;--bad:#ff6b6b}}
+body{margin:0;padding:20px;background:var(--bg);color:var(--fg);font:16px system-ui,sans-serif}
+main{max-width:480px;margin:0 auto}
+.card{background:var(--card);border:1px solid var(--bd);border-radius:12px;padding:16px;margin-bottom:14px}
+input,select,button{width:100%;box-sizing:border-box;padding:12px;margin-top:8px;border-radius:8px;border:1px solid var(--bd);background:var(--bg);color:var(--fg);font:inherit}
+button{background:var(--fg);color:var(--bg);border:0;font-weight:600}
+button:disabled{opacity:.4}
+.ok{color:var(--ok)}.bad{color:var(--bad)}#status{font-weight:600}
+label{display:flex;gap:8px;align-items:center;margin-top:10px}label input{width:auto;margin:0}
+pre{white-space:pre-wrap;font-size:13px;margin:0}small{opacity:.7}
+</style></head><body><main>
+
+<div id="lock" class="card" style="display:none">
+  <h2 style="margin-top:0">Enter password</h2>
+  <input id="pass" type="password" inputmode="numeric" placeholder="Password">
+  <div id="perr" class="bad"></div>
+</div>
+
+<div id="app" style="display:none">
+<h1>GitHub Updater</h1>
+
+<div class="card" id="connectCard">
+  <div id="status">Not connected to GitHub</div>
+  <button id="connect">Sign in with GitHub</button>
+</div>
+
+<div class="card">
+  <select id="repo" disabled><option>Connect GitHub first…</option></select>
+  <input id="folder" placeholder="Folder in repo (optional)">
+  <input id="files" type="file" multiple>
+  <label><input id="strip" type="checkbox" checked> Strip top-level folder from zips</label>
+  <input id="msg" placeholder="Comment (optional)">
+  <button id="send" disabled>Update repo</button>
+</div>
+
+<div class="card"><pre id="log">Waiting…</pre></div>
+</div>
+
+<script>
+const $=id=>document.getElementById(id);
+const PASS='1714';
+const CLIENT_ID='PASTE_CLIENT_ID';
+const WORKER_URL='PASTE_WORKER_URL';
+let TOKEN='';
+const log=t=>$('log').textContent=t;
+const set=(k,v)=>{try{localStorage.setItem('gu_'+k,v)}catch(e){}};
+const get=k=>{try{return localStorage.getItem('gu_'+k)||''}catch(e){return ''}};
+let repos=[];
+
+async function gh(path,opts={}){
+  const r=await fetch(path.startsWith('http')?path:'https://api.github.com'+path,{...opts,headers:{
+    Authorization:'Bearer '+TOKEN,
+    Accept:'application/vnd.github+json','Content-Type':'application/json'}});
+  const t=await r.text();
+  if(!r.ok)throw new Error(`GitHub ${r.status}: ${t.slice(0,160)}`);
+  return t?JSON.parse(t):{};
+}
+const sel=()=>repos.find(r=>r.full_name===$('repo').value);
+const ready=()=>{$('send').disabled=!(sel()&&$('files').files.length)};
+
+async function connect(){
+  $('status').className='';$('status').textContent='Connecting…';
+  try{
+    const me=await gh('/user');
+    repos=[];
+    for(let p=1;p<=5;p++){
+      const page=await gh(`/user/repos?per_page=100&page=${p}&sort=pushed&affiliation=owner,collaborator,organization_member`);
+      repos.push(...page);
+      if(page.length<100)break;
+    }
+    repos=repos.filter(r=>r.permissions?.push&&!r.archived);
+    $('repo').innerHTML=repos.map(r=>`<option value="${r.full_name}">${r.full_name}</option>`).join('');
+    const last=get('repo');
+    if(repos.some(r=>r.full_name===last))$('repo').value=last;
+    $('repo').disabled=false;
+    $('status').className='ok';
+    $('status').textContent=`Connected as ${me.login} · ${repos.length} repos`;
+  }catch(e){
+    if(String(e.message).includes(' 401')){TOKEN='';set('token','')}
+    $('status').className='bad';$('status').textContent='Not connected: '+e.message;
+  }
+  ready();
+}
+
+function b64(file){return new Promise((res,rej)=>{const r=new FileReader();r.onload=()=>res(r.result.split(',')[1]);r.onerror=rej;r.readAsDataURL(file)})}
+
+async function collect(){
+  const out=[];
+  for(const f of $('files').files){
+    if(/\.zip$/i.test(f.name)){
+      const z=await JSZip.loadAsync(f);
+      const es=Object.values(z.files).filter(e=>!e.dir&&!e.name.startsWith('__MACOSX')&&!e.name.includes('.git/')&&!e.name.endsWith('.DS_Store'));
+      let prefix='';
+      if($('strip').checked){
+        const roots=new Set(es.map(e=>e.name.split('/')[0]));
+        if(roots.size===1&&es.every(e=>e.name.includes('/')))prefix=[...roots][0]+'/';
+      }
+      for(const e of es)out.push({path:e.name.slice(prefix.length),content:await e.async('base64')});
+    }else out.push({path:f.name,content:await b64(f)});
+  }
+  const dir=$('folder').value.trim().replace(/^\/+|\/+$/g,'');
+  return dir?out.map(o=>({...o,path:dir+'/'+o.path})):out;
+}
+
+async function send(){
+  const r=sel();if(!r)return;
+  $('send').disabled=true;log('Reading files…');
+  try{
+    const files=await collect();
+    if(!files.length)throw new Error('No files found');
+    const R=r.full_name,B=r.default_branch;
+    const ref=await gh(`/repos/${R}/git/ref/heads/${B}`);
+    const parent=ref.object.sha;
+    const pc=await gh(`/repos/${R}/git/commits/${parent}`);
+    const tree=[];
+    for(let i=0;i<files.length;i+=8){
+      log(`Uploading ${Math.min(i+8,files.length)}/${files.length}…`);
+      const batch=files.slice(i,i+8);
+      const blobs=await Promise.all(batch.map(x=>gh(`/repos/${R}/git/blobs`,{method:'POST',body:JSON.stringify({content:x.content,encoding:'base64'})})));
+      batch.forEach((x,j)=>tree.push({path:x.path,mode:'100644',type:'blob',sha:blobs[j].sha}));
+    }
+    const nt=await gh(`/repos/${R}/git/trees`,{method:'POST',body:JSON.stringify({base_tree:pc.tree.sha,tree})});
+    const c=await gh(`/repos/${R}/git/commits`,{method:'POST',body:JSON.stringify({message:$('msg').value.trim()||'Update files',tree:nt.sha,parents:[parent]})});
+    await gh(`/repos/${R}/git/refs/heads/${B}`,{method:'PATCH',body:JSON.stringify({sha:c.sha})});
+    log(`Done. ${files.length} files committed to ${R} (${B}).\nhttps://github.com/${R}/commit/${c.sha}`);
+  }catch(e){log('Error: '+e.message)}
+  ready();
+}
+
+async function showApp(){
+  $('lock').style.display='none';$('app').style.display='block';
+  const q=new URLSearchParams(location.search),code=q.get('code');
+  if(code){
+    history.replaceState({},'',location.pathname);
+    if(q.get('state')===get('state')){
+      $('status').textContent='Signing in…';
+      try{
+        const r=await fetch(WORKER_URL,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({code})});
+        const d=await r.json();
+        if(!d.access_token)throw new Error(d.error||'Sign-in failed');
+        set('token',d.access_token);
+      }catch(e){$('status').className='bad';$('status').textContent=e.message;return}
+    }
+  }
+  TOKEN=get('token');
+  if(TOKEN)connect();
+}
+function signIn(){
+  const st=Math.random().toString(36).slice(2);set('state',st);
+  location.href='https://github.com/login/oauth/authorize?client_id='+CLIENT_ID+'&scope=repo&state='+st+'&redirect_uri='+encodeURIComponent(location.origin+location.pathname);
+}
+$('repo').addEventListener('change',()=>{set('repo',$('repo').value);ready()});
+$('files').addEventListener('change',ready);
+$('connect').onclick=signIn;
+$('send').onclick=send;
+
+if(get('unlocked')==='1')showApp();else $('lock').style.display='block';
+$('pass').addEventListener('input',()=>{
+  if($('pass').value===PASS){set('unlocked','1');showApp()}
+  else if($('pass').value.length>=PASS.length)$('perr').textContent='Wrong password';
+});
+</script></main></body></html>
