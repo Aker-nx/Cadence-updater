@@ -1,0 +1,120 @@
+<!doctype html>
+<html lang="en"><head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Cadence Updater</title>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.1/jszip.min.js"></script>
+<style>
+:root{color-scheme:light dark;--bg:#fafafa;--fg:#161616;--card:#fff;--bd:#ddd;--ok:#1a7f37;--bad:#c62828}
+@media(prefers-color-scheme:dark){:root{--bg:#111;--fg:#eee;--card:#1b1b1b;--bd:#333;--ok:#4cc26b;--bad:#ff6b6b}}
+body{margin:0;padding:20px;background:var(--bg);color:var(--fg);font:16px system-ui,sans-serif}
+main{max-width:480px;margin:0 auto}
+.card{background:var(--card);border:1px solid var(--bd);border-radius:12px;padding:16px;margin-bottom:14px}
+input,button{width:100%;box-sizing:border-box;padding:12px;margin-top:8px;border-radius:8px;border:1px solid var(--bd);background:var(--bg);color:var(--fg);font:inherit}
+button{background:var(--fg);color:var(--bg);border:0;font-weight:600}
+button:disabled{opacity:.4}
+#status{font-weight:600}.ok{color:var(--ok)}.bad{color:var(--bad)}
+label{display:flex;gap:8px;align-items:center;margin-top:10px}label input{width:auto;margin:0}
+pre{white-space:pre-wrap;font-size:13px;margin:0}small{opacity:.7}
+</style></head><body><main>
+<div id="lock" class="card" style="display:none">
+  <h2 style="margin-top:0">Enter password</h2>
+  <input id="pass" type="password" inputmode="numeric" placeholder="Password">
+  <div id="perr" class="bad"></div>
+</div>
+<div id="app" style="display:none">
+<h1>Cadence Updater</h1>
+<div class="card">
+  <div id="status">Not connected</div>
+  <input id="repo" placeholder="Cadence repo (owner/name)">
+  <input id="branch" placeholder="Branch (default: main)">
+  <input id="token" type="password" placeholder="GitHub token">
+  <small>Saved automatically in this browser.</small>
+  <button id="check">Connect to Cadence</button>
+</div>
+<div class="card">
+  <input id="zip" type="file" accept=".zip">
+  <label><input id="strip" type="checkbox" checked> Strip top-level folder</label>
+  <input id="msg" placeholder="Commit message (optional)">
+  <button id="send" disabled>Upload &amp; update Cadence</button>
+</div>
+<div class="card"><pre id="log">Waiting…</pre></div>
+</div>
+</main>
+<script>
+const $=id=>document.getElementById(id);
+let connected=false;
+const PASS='1714';
+const log=t=>$('log').textContent=t;
+const store=(k,v)=>{try{v===undefined?localStorage.getItem(k):localStorage.setItem(k,v)}catch(e){}};
+['repo','branch','token'].forEach(k=>{try{$(k).value=localStorage.getItem('cu_'+k)||''}catch(e){}});
+// save settings automatically as you type
+['repo','branch','token'].forEach(k=>$(k).addEventListener('input',()=>store('cu_'+k,$(k).value)));
+
+function showApp(){
+  $('lock').style.display='none';$('app').style.display='block';
+  if($('repo').value&&$('token').value)$('check').click(); // auto-connect
+}
+let unlocked=false;
+try{unlocked=localStorage.getItem('cu_unlocked')==='1'}catch(e){}
+if(unlocked)showApp();else $('lock').style.display='block';
+$('pass').addEventListener('input',()=>{
+  if($('pass').value===PASS){store('cu_unlocked','1');showApp()}
+  else if($('pass').value.length>=PASS.length)$('perr').textContent='Wrong password';
+});
+
+async function gh(path,opts={}){
+  const r=await fetch('https://api.github.com'+path,{...opts,headers:{
+    Authorization:'Bearer '+$('token').value.trim(),
+    Accept:'application/vnd.github+json','Content-Type':'application/json'}});
+  const t=await r.text();
+  if(!r.ok)throw new Error(`GitHub ${r.status}: ${t.slice(0,160)}`);
+  return t?JSON.parse(t):{};
+}
+const R=()=>$('repo').value.trim(), B=()=>$('branch').value.trim()||'main';
+
+$('check').onclick=async()=>{
+  $('status').className='';$('status').textContent='Checking…';
+  try{
+    const r=await gh(`/repos/${R()}`);
+    await gh(`/repos/${R()}/git/ref/heads/${B()}`);
+    if(!r.permissions?.push)throw new Error('Token has no push access');
+    ['repo','branch','token'].forEach(k=>store('cu_'+k,$(k).value));
+    connected=true;$('status').className='ok';$('status').textContent=`Connected: ${r.full_name} (${B()})`;
+  }catch(e){connected=false;$('status').className='bad';$('status').textContent='Not connected: '+e.message}
+  $('send').disabled=!connected;
+};
+
+$('send').onclick=async()=>{
+  const f=$('zip').files[0];
+  if(!f)return log('Choose a zip first.');
+  $('send').disabled=true;log('Reading zip…');
+  try{
+    const z=await JSZip.loadAsync(f);
+    const entries=Object.values(z.files).filter(e=>!e.dir&&!e.name.startsWith('__MACOSX')&&!e.name.includes('.git/')&&!e.name.endsWith('.DS_Store'));
+    let prefix='';
+    if($('strip').checked){
+      const roots=new Set(entries.map(e=>e.name.split('/')[0]));
+      if(roots.size===1&&entries.every(e=>e.name.includes('/')))prefix=[...roots][0]+'/';
+    }
+    const files=[];
+    for(const e of entries)files.push({path:e.name.slice(prefix.length),content:await e.async('base64')});
+
+    const ref=await gh(`/repos/${R()}/git/ref/heads/${B()}`);
+    const parent=ref.object.sha;
+    const pc=await gh(`/repos/${R()}/git/commits/${parent}`);
+    const tree=[];
+    for(let i=0;i<files.length;i+=8){
+      log(`Uploading ${Math.min(i+8,files.length)}/${files.length}…`);
+      const batch=files.slice(i,i+8);
+      const blobs=await Promise.all(batch.map(x=>gh(`/repos/${R()}/git/blobs`,{method:'POST',body:JSON.stringify({content:x.content,encoding:'base64'})})));
+      batch.forEach((x,j)=>tree.push({path:x.path,mode:'100644',type:'blob',sha:blobs[j].sha}));
+    }
+    const nt=await gh(`/repos/${R()}/git/trees`,{method:'POST',body:JSON.stringify({base_tree:pc.tree.sha,tree})});
+    const c=await gh(`/repos/${R()}/git/commits`,{method:'POST',body:JSON.stringify({message:$('msg').value||'Update from zip upload',tree:nt.sha,parents:[parent]})});
+    await gh(`/repos/${R()}/git/refs/heads/${B()}`,{method:'PATCH',body:JSON.stringify({sha:c.sha})});
+    log(`Done. ${files.length} files committed.\nhttps://github.com/${R()}/commit/${c.sha}`);
+  }catch(e){log('Error: '+e.message)}
+  $('send').disabled=!connected;
+};
+</script></body></html>
